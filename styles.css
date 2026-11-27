@@ -264,3 +264,22 @@ textarea.input { resize: vertical; min-height: 64px; }
 .bank-row small { display: block; font-size: 11px; color: var(--muted); }
 .acc-edit { background: var(--card2); border: 1px solid var(--line); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
 .acc-new { border: 1.5px dashed var(--line); border-radius: 14px; padding: 12px; }
+
+/* ---------- v1.2: leitura de nota fiscal ---------- */
+.scan-btn { width: 100%; display: flex; align-items: center; gap: 12px; text-align: left; padding: 12px 14px; border-radius: 14px; border: 1.5px dashed var(--pri); background: var(--pri-soft); color: var(--text); margin-bottom: 10px; }
+.scan-btn[disabled] { opacity: .6; }
+.scan-btn .scan-ico { font-size: 26px; }
+.scan-btn b { display: block; color: var(--pri); }
+.scan-btn small { display: block; color: var(--muted); font-size: 12px; }
+.scan-status { border-radius: 12px; padding: 10px 12px; font-size: 13px; margin-bottom: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.scan-status.loading { background: var(--card2); color: var(--muted); }
+.scan-status.ok { background: var(--green-soft); color: var(--text); display: block; }
+.scan-status.ok b { color: var(--green); }
+.scan-status.ok span { color: var(--muted); }
+.scan-status.bad { background: var(--red-soft); color: var(--red); }
+.spin { width: 16px; height: 16px; border: 2.5px solid var(--line); border-top-color: var(--pri); border-radius: 50%; display: inline-block; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.pay-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.pay-chips .chip.on { background: var(--green); border-color: var(--green); }
+.pulse { animation: pulse 1.2s ease 3; border-radius: 12px; }
+@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 transparent; } 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--pri) 30%, transparent); } }

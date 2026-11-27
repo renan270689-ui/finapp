@@ -3,9 +3,9 @@
 //  App web/PWA: lançamentos compartilhados em tempo real,
 //  notificações entre os membros e painel financeiro.
 // ============================================================
-import { firebaseConfig, vapidKey, APP_NAME, APP_TAGLINE } from './config.js';
+import { firebaseConfig, vapidKey, APP_NAME, APP_TAGLINE, AI_MODELS, APP_CHECK_SITE_KEY } from './config.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const DEMO = !firebaseConfig || !firebaseConfig.apiKey;
 
 /* ------------------------------------------------------------
@@ -102,6 +102,14 @@ const DEFAULT_CATS = {
     { id: 'outros_r', name: 'Outros', icon: '➕', color: '#65a30d' },
   ],
 };
+const PAY = [
+  { id: 'pix', t: 'Pix', icon: '⚡' },
+  { id: 'debito', t: 'Débito', icon: '💳' },
+  { id: 'credito', t: 'Crédito', icon: '💳' },
+  { id: 'dinheiro', t: 'Dinheiro', icon: '💵' },
+  { id: 'boleto', t: 'Boleto', icon: '🧾' },
+];
+const payLabel = (id) => (PAY.find((p) => p.id === id) || {}).t || '';
 const EXTRA_COLORS = ['#f43f5e', '#06b6d4', '#eab308', '#7c3aed', '#22d3ee', '#fb923c', '#4ade80'];
 
 /* ------------------------------------------------------------
@@ -163,6 +171,7 @@ function demoBackend() {
     async updateHousehold(hid, patch) { db = load(); Object.entries(patch).forEach(([k, v]) => setPath(db.household, k, v)); save(); },
     async regenerateInvite(hid) { db = load(); db.household.inviteCode = genCode(); save(); return db.household.inviteCode; },
     async log(hid, act) { db = load(); pushAct(act); save(); },
+    async readReceipt() { throw new Error('A leitura de nota fiscal funciona com o app conectado ao Firebase (fora do modo demonstração).'); },
     async enablePush() { return false; },
     async resetDemo() { localStorage.removeItem(KEY); sessionStorage.removeItem(ME); location.reload(); },
   };
@@ -172,7 +181,7 @@ function demoBackend() {
  *  Backend: FIREBASE (Auth + Firestore em tempo real + FCM)
  * ---------------------------------------------------------- */
 async function firebaseBackend() {
-  const V = '10.12.2';
+  const V = '12.19.0';
   const base = `https://www.gstatic.com/firebasejs/${V}/`;
   const [{ initializeApp }, A, F] = await Promise.all([
     import(base + 'firebase-app.js'),
@@ -180,6 +189,12 @@ async function firebaseBackend() {
     import(base + 'firebase-firestore.js'),
   ]);
   const app = initializeApp(firebaseConfig);
+  if (APP_CHECK_SITE_KEY) {
+    try {
+      const AC = await import(base + 'firebase-app-check.js');
+      AC.initializeAppCheck(app, { provider: new AC.ReCaptchaEnterpriseProvider(APP_CHECK_SITE_KEY), isTokenAutoRefreshEnabled: true });
+    } catch (e) { console.warn('App Check', e); }
+  }
   const auth = A.getAuth(app);
   A.setPersistence(auth, A.browserLocalPersistence).catch(() => {});
   let db;
@@ -289,6 +304,44 @@ async function firebaseBackend() {
       if (old) b.delete(F.doc(db, 'invites', old));
       await b.commit();
       return code;
+    },
+    async readReceipt(base64, mimeType, catList) {
+      const AI = await import(base + 'firebase-ai.js');
+      const ai = AI.getAI(app, { backend: new AI.GoogleAIBackend() });
+      const Sc = AI.Schema;
+      const schema = Sc.object({
+        properties: {
+          ok: Sc.boolean(),
+          estabelecimento: Sc.string(),
+          valorTotal: Sc.number(),
+          data: Sc.string(),
+          categoria: Sc.enumString({ enum: catList.map((c) => c.id) }),
+          formaPagamento: Sc.enumString({ enum: ['pix', 'debito', 'credito', 'dinheiro', 'boleto', 'desconhecido'] }),
+          itens: Sc.string(),
+        },
+        optionalProperties: ['estabelecimento', 'valorTotal', 'data', 'categoria', 'formaPagamento', 'itens'],
+      });
+      const prompt = `Você lê fotos de notas e cupons fiscais brasileiros (NFC-e, cupom SAT, NF-e, recibos, comprovantes de pagamento).
+Extraia os dados e responda em JSON:
+- ok: false se a imagem não for um documento de compra/pagamento legível.
+- estabelecimento: nome comercial curto da loja/empresa (ex.: "Supermercado Confiança", "Drogasil", "Posto Shell"). Evite razão social longa com LTDA/S.A.
+- valorTotal: valor TOTAL efetivamente pago, em reais, número com ponto decimal (ex.: 123.45). Use "VALOR A PAGAR"/"TOTAL" após descontos, nunca subtotal nem troco.
+- data: data da compra no formato AAAA-MM-DD.
+- categoria: escolha o id mais adequado desta lista: ${catList.map((c) => `${c.id} = ${c.name}`).join('; ')}.
+- formaPagamento: pix, debito, credito, dinheiro ou boleto, se estiver escrito no documento; senão "desconhecido".
+- itens: resumo de até 80 caracteres dos principais itens comprados (ex.: "Arroz, feijão, carne, produtos de limpeza").`;
+      let lastErr;
+      for (const model of AI_MODELS || ['gemini-2.5-flash']) {
+        try {
+          const m = AI.getGenerativeModel(ai, { model, generationConfig: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0 } });
+          const r = await m.generateContent([prompt, { inlineData: { data: base64, mimeType } }]);
+          return JSON.parse(r.response.text());
+        } catch (e) {
+          lastErr = e;
+          if (!/not found|404|not supported|is not available|deprecated/i.test(e.message || '')) throw e;
+        }
+      }
+      throw lastErr;
     },
     async enablePush(hid, u, reg) {
       if (!vapidKey || !reg) return false;
@@ -694,6 +747,7 @@ function txItem(t) {
   if (t.installment) meta.push(`${t.installment.n}/${t.installment.total}`);
   if (t.recurring) meta.push('🔁');
   const ac = t.accountId && accounts().find((a) => a.id === t.accountId);
+  if (t.payMethod) meta.push(payLabel(t.payMethod));
   if (ac) meta.push(ac.name);
   meta.push(firstName(respName(t)));
   return `<div class="tx ${late ? 'late' : ''} ${p ? 'paid' : ''} ${S.flashIds.has(t.id) ? 'flash' : ''}" data-act="edit" data-id="${t.id}">
@@ -1035,6 +1089,7 @@ function openTxForm(tx = null, preset = {}) {
     type: tx?.type || preset.type || 'despesa',
     category: tx?.category || null,
     rec: 'none',
+    pay: tx?.payMethod || '',
   };
   const defaultDate = editing ? tx.dueDate : S.month === curYM() ? todayStr() : `${S.month}-01`;
   const respOpts = [...S.hh.members.map((u) => [u, memberName(u)]), ['ambos', 'Ambos / casa']];
@@ -1046,11 +1101,15 @@ function openTxForm(tx = null, preset = {}) {
   openSheet(`<form data-form="tx" autocomplete="off">
     <div class="sheet-h"><h2>${editing ? 'Editar lançamento' : 'Novo lançamento'}</h2><button type="button" class="x-btn" data-act="closeSheet" aria-label="Fechar">✕</button></div>
     <div class="type-toggle"><button type="button" data-t="despesa" class="despesa">↓ Despesa</button><button type="button" data-t="receita" class="receita">↑ Receita</button></div>
+    ${!editing ? `<button type="button" class="scan-btn" id="scanBtn"><span class="scan-ico">📷</span><span><b>Fotografar nota fiscal</b><small>O app lê valor, loja, data e categoria</small></span></button>
+    <input type="file" accept="image/*" id="scanInput" hidden>
+    <div class="scan-status hidden" id="scanStatus"></div>` : ''}
     <input class="amount-input" name="amount" inputmode="numeric" value="${money(tx?.amount || 0)}" aria-label="Valor">
     <div class="amount-hint" id="amtHint"></div>
     <label class="field"><span>Descrição</span><input class="input" name="description" required maxlength="80" value="${esc(tx?.description || '')}" placeholder="Ex.: Conta de luz, Mercado, Salário…" list="descList"></label>
     <datalist id="descList">${[...new Set(S.txs.map((t) => t.description))].slice(0, 60).map((d) => `<option value="${esc(d)}">`).join('')}</datalist>
     <div class="field"><span>Categoria</span><div class="cat-grid" id="catGrid"></div></div>
+    <div class="field" id="payField"><span>Forma de pagamento</span><div class="pay-chips" id="payChips">${PAY.map((o) => `<button type="button" class="chip" data-p="${o.id}">${o.icon} ${o.t}</button>`).join('')}</div></div>
     <div class="two">
       <label class="field"><span id="dateLbl">Vencimento</span><input class="input" type="date" name="dueDate" required value="${defaultDate}"></label>
       <label class="field"><span>Responsável</span><select class="input" name="responsavel">${respOpts.map(([v, t]) => `<option value="${esc(v)}" ${v === resp ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
@@ -1087,6 +1146,17 @@ function openTxForm(tx = null, preset = {}) {
     };
     $('.type-toggle', p).addEventListener('click', (e) => { const b = e.target.closest('[data-t]'); if (b) { st.type = b.dataset.t; sync(); } });
     $('#catGrid', p).addEventListener('click', (e) => { const b = e.target.closest('[data-c]'); if (b) { st.category = b.dataset.c; $$('.cat-opt', p).forEach((x) => x.classList.toggle('on', x === b)); } });
+    const syncPay = () => $$('#payChips .chip', p).forEach((x) => x.classList.toggle('on', x.dataset.p === st.pay));
+    $('#payChips', p).addEventListener('click', (e) => {
+      const b = e.target.closest('[data-p]');
+      if (!b) return;
+      st.pay = st.pay === b.dataset.p ? '' : b.dataset.p;
+      if (['pix', 'debito', 'dinheiro'].includes(st.pay) && !editing) form.paid.checked = true;
+      $('#payField', p).classList.remove('pulse');
+      syncPay();
+    });
+    syncPay();
+    if (!editing) bindReceiptScan(p, form, st, sync, syncPay);
     // Máscara tipo "caixa eletrônico": os dígitos entram sempre pela direita
     bindMoneyInput(amt, hint);
     if (form.rec) form.rec.addEventListener('change', () => { st.rec = form.rec.value; $('#parcWrap', p).classList.toggle('hidden', st.rec !== 'parcelada'); hint(); });
@@ -1100,6 +1170,67 @@ function openTxForm(tx = null, preset = {}) {
     form._tx = tx;
     sync();
     if (!editing) setTimeout(() => amt.focus(), 300);
+  });
+}
+
+// Reduz a foto (até 1600px, JPEG) antes de enviar para leitura. A foto não é salva.
+async function shrinkImage(file) {
+  let src;
+  try { src = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+  catch {
+    src = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Formato de imagem não suportado. Tente tirar a foto de novo.')); i.src = URL.createObjectURL(file); });
+  }
+  const w = src.width, h = src.height, k = Math.min(1, 1600 / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * k); c.height = Math.round(h * k);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.82).split(',')[1];
+}
+
+function receiptErrorMsg(e) {
+  const m = (e && (e.code || '') + ' ' + (e.message || '')) || '';
+  if (/app-?check/i.test(m)) return 'A proteção App Check bloqueou a leitura. Me avise para ajustar a configuração.';
+  if (/429|quota|exhausted|rate/i.test(m)) return 'Limite gratuito de leituras atingido por agora. Tente em alguns minutos ou preencha à mão.';
+  if (/network|fetch|offline/i.test(m) || !navigator.onLine) return 'Sem internet para ler a nota. Preencha à mão ou tente de novo.';
+  return e && e.message ? e.message : 'Não foi possível ler a nota.';
+}
+
+function bindReceiptScan(p, form, st, sync, syncPay) {
+  const btn = $('#scanBtn', p), inp = $('#scanInput', p), box = $('#scanStatus', p);
+  if (!btn) return;
+  const status = (html, kind) => { box.className = `scan-status ${kind || ''}`; box.innerHTML = html; };
+  btn.addEventListener('click', () => inp.click());
+  inp.addEventListener('change', async () => {
+    const file = inp.files && inp.files[0];
+    inp.value = '';
+    if (!file) return;
+    btn.disabled = true;
+    status('<span class="spin"></span> Lendo a nota fiscal…', 'loading');
+    try {
+      const b64 = await shrinkImage(file);
+      const r = await B.readReceipt(b64, 'image/jpeg', cats().despesa);
+      if (!r || r.ok === false || !r.valorTotal) throw new Error('Não consegui ler esta nota. Tente uma foto mais nítida, com a nota inteira, reta e bem iluminada.');
+      st.type = 'despesa';
+      const cents = Math.round(Number(r.valorTotal) * 100);
+      form.amount.value = money(cents);
+      if (r.estabelecimento) form.description.value = String(r.estabelecimento).slice(0, 80);
+      if (r.categoria && cats().despesa.some((c) => c.id === r.categoria)) st.category = r.categoria;
+      const t = todayStr();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(r.data || '') && r.data <= addDays(t, 1) && r.data >= addDays(t, -400)) form.dueDate.value = r.data;
+      else form.dueDate.value = t;
+      form.paid.checked = true;
+      if (r.itens && !form.notes.value.trim()) form.notes.value = String(r.itens).slice(0, 300);
+      if (PAY.some((o) => o.id === r.formaPagamento)) st.pay = r.formaPagamento;
+      sync(); syncPay();
+      const cat = cats().despesa.find((c) => c.id === st.category);
+      status(`<b>✓ Nota lida</b> ${esc(form.description.value)} · ${money(cents)} · ${cat ? cat.icon + ' ' + esc(cat.name) : ''}<br><span>${st.pay ? 'Forma de pagamento identificada: ' + esc(payLabel(st.pay)) + '. Confira e salve.' : 'Agora é só informar como foi pago 👇'}</span>`, 'ok');
+      const pf = $('#payField', p);
+      if (!st.pay) pf.classList.add('pulse');
+      pf.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (e) {
+      console.error(e);
+      status(`⚠️ ${esc(receiptErrorMsg(e))}`, 'bad');
+    } finally { btn.disabled = false; }
   });
 }
 
@@ -1142,7 +1273,7 @@ async function saveTx(form) {
   const dueDate = form.dueDate.value;
   const accountId = form.accountId ? form.accountId.value : tx?.accountId || '';
   if (form.accountId) ls.set(`adois_lastacct_${S.user.uid}`, accountId);
-  const fields = { type: st.type, description, category: st.category, amount, responsavel: form.responsavel.value, notes: form.notes.value.trim(), accountId };
+  const fields = { type: st.type, description, category: st.category, amount, responsavel: form.responsavel.value, notes: form.notes.value.trim(), accountId, payMethod: st.pay || '' };
   const nowTs = Date.now();
   const me = S.user;
   const tipo = st.type === 'receita' ? 'uma receita' : 'uma despesa';
