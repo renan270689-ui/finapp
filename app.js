@@ -5,7 +5,7 @@
 // ============================================================
 import { firebaseConfig, vapidKey, APP_NAME, APP_TAGLINE } from './config.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const DEMO = !firebaseConfig || !firebaseConfig.apiKey;
 
 /* ------------------------------------------------------------
@@ -162,6 +162,7 @@ function demoBackend() {
     async deleteTxs(hid, ids, act) { db = load(); ids.forEach((id) => delete db.txs[id]); pushAct(act); save(); },
     async updateHousehold(hid, patch) { db = load(); Object.entries(patch).forEach(([k, v]) => setPath(db.household, k, v)); save(); },
     async regenerateInvite(hid) { db = load(); db.household.inviteCode = genCode(); save(); return db.household.inviteCode; },
+    async log(hid, act) { db = load(); pushAct(act); save(); },
     async enablePush() { return false; },
     async resetDemo() { localStorage.removeItem(KEY); sessionStorage.removeItem(ME); location.reload(); },
   };
@@ -279,6 +280,7 @@ async function firebaseBackend() {
       await b.commit();
     },
     updateHousehold: (hid, patch) => F.updateDoc(hhRef(hid), patch),
+    log: (hid, act) => F.setDoc(F.doc(actCol(hid)), { ...act, ts: now() }),
     async regenerateInvite(hid, old) {
       const code = genCode();
       const b = F.writeBatch(db);
@@ -380,13 +382,41 @@ function monthStats(ym) {
     atrasadas: des.filter((x) => !isPaid(x) && x.dueDate < t),
   };
 }
+/* --- Saldos ---------------------------------------------------------
+ * Com contas bancárias cadastradas, o "saldo atual" é o saldo informado de
+ * cada banco + o que foi pago/recebido no app DEPOIS da última atualização
+ * daquele banco. Sem contas, usa o saldo inicial + tudo que já foi pago.
+ * O saldo de qualquer fim de mês sai do saldo atual, considerando os
+ * lançamentos pelo vencimento — assim o saldo final de um mês é exatamente
+ * o saldo anterior do mês seguinte.
+ * ------------------------------------------------------------------- */
+const accounts = () => (S.hh && Array.isArray(S.hh.accounts) ? S.hh.accounts : []);
+const dateOfMs = (ms) => { const d = new Date(ms || 0); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+function paidAfter(t, anchorMs) {
+  if (!isPaid(t)) return false;
+  if (t.paidTs) return t.paidTs > anchorMs;
+  return !!t.paidAt && t.paidAt > dateOfMs(anchorMs);
+}
+const flow = (list) => list.reduce((s, t) => s + sign(t) * t.amount, 0);
+function accountBalance(a) {
+  return (a.balance || 0) + flow(S.txs.filter((t) => t.accountId === a.id && paidAfter(t, a.updatedAt || 0)));
+}
 function balanceNow() {
-  return (S.hh?.initialBalance || 0) + S.txs.filter(isPaid).reduce((s, t) => s + sign(t) * t.amount, 0);
+  const acc = accounts();
+  if (!acc.length) return (S.hh?.initialBalance || 0) + flow(S.txs.filter(isPaid));
+  const ids = new Set(acc.map((a) => a.id));
+  const anchor = Math.max(...acc.map((a) => a.updatedAt || 0));
+  const unlinked = flow(S.txs.filter((t) => !ids.has(t.accountId) && paidAfter(t, anchor)));
+  return acc.reduce((s, a) => s + accountBalance(a), 0) + unlinked;
 }
-function balanceProjected(ym) {
-  const end = lastDay(ym);
-  return (S.hh?.initialBalance || 0) + S.txs.filter((t) => isPaid(t) || t.dueDate <= end).reduce((s, t) => s + sign(t) * t.amount, 0);
+// Saldo ao fim de um dia: saldo atual − pagos com vencimento depois + pendentes com vencimento até lá
+function balanceAtEnd(dateStr) {
+  const paidLater = flow(S.txs.filter((t) => isPaid(t) && t.dueDate > dateStr));
+  const pendingUntil = flow(S.txs.filter((t) => !isPaid(t) && t.dueDate <= dateStr));
+  return balanceNow() - paidLater + pendingUntil;
 }
+const balanceProjected = (ym) => balanceAtEnd(lastDay(ym));
+const balancePrevious = (ym) => balanceAtEnd(lastDay(addMonthsYM(ym, -1)));
 const overdueAll = () => S.txs.filter((t) => t.type === 'despesa' && !isPaid(t) && t.dueDate < todayStr()).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
 
 /* ------------------------------------------------------------
@@ -424,7 +454,7 @@ function handleActivity(list) {
   }
   updateBell();
 }
-const actIcon = (a) => ({ add: '➕', edit: '✏️', pay: '✅', unpay: '↩️', delete: '🗑️', join: '👋', create: '🏡' }[a] || '🔔');
+const actIcon = (a) => ({ add: '➕', edit: '✏️', pay: '✅', unpay: '↩️', delete: '🗑️', join: '👋', create: '🏡', bank: '🏦' }[a] || '🔔');
 
 function notify(title, body, icon) {
   toast(title, body, 'info', icon);
@@ -663,6 +693,8 @@ function txItem(t) {
   const meta = [c.name, fmtDate(t.dueDate)];
   if (t.installment) meta.push(`${t.installment.n}/${t.installment.total}`);
   if (t.recurring) meta.push('🔁');
+  const ac = t.accountId && accounts().find((a) => a.id === t.accountId);
+  if (ac) meta.push(ac.name);
   meta.push(firstName(respName(t)));
   return `<div class="tx ${late ? 'late' : ''} ${p ? 'paid' : ''} ${S.flashIds.has(t.id) ? 'flash' : ''}" data-act="edit" data-id="${t.id}">
     <button class="chk ${p ? 'on' : ''}" data-act="toggle" data-id="${t.id}" aria-label="${p ? 'Marcar como pendente' : 'Marcar como pago'}">${p ? '✓' : ''}</button>
@@ -689,13 +721,16 @@ function viewPainel() {
     ${overdue.length ? `<button class="alert" data-act="goContas" data-v="atrasadas"><span style="font-size:20px">⚠️</span><span class="grow">${overdue.length} conta${overdue.length > 1 ? 's' : ''} atrasada${overdue.length > 1 ? 's' : ''} · ${money(sum(overdue))}</span><span>›</span></button>` : ''}
 
     <div class="card hero">
-      <div class="lbl">Saldo em conta hoje</div>
+      <div class="row-between" style="position:relative;z-index:1"><div class="lbl">${accounts().length ? 'Saldo atual nos bancos' : 'Saldo em conta hoje'}</div><button class="hero-btn" data-act="accounts">Ajustar saldos</button></div>
       <div class="big num">${money(balanceNow())}</div>
       <div class="hero-row">
-        <div><span>Resultado de ${MONTHS[+S.month.slice(5) - 1].toLowerCase()}</span><b class="num">${saldoMes >= 0 ? '+' : ''}${money(saldoMes)}</b></div>
-        <div><span>Previsto no fim do mês</span><b class="num">${money(balanceProjected(S.month))}</b></div>
+        <div><span>Saldo previsto em ${MONTHS[+S.month.slice(5) - 1].toLowerCase()}</span><b class="num">${money(balanceProjected(S.month))}</b></div>
+        <div><span>Previsto somando tudo</span><b class="num">${money(balanceNow() + flow(S.txs.filter((t) => !isPaid(t))))}</b></div>
       </div>
     </div>
+
+    ${flowCardHTML(m)}
+    ${banksCardHTML()}
 
     <div class="kpis">
       <button class="kpi" data-act="goLanc" data-v="receita"><div class="k-top"><span class="k-ico bg-g">↑</span>Receitas</div><div class="k-val g num">${money(m.recTotal)}</div><div class="k-sub">${money(m.recPaid)} recebido</div></button>
@@ -723,6 +758,66 @@ function viewPainel() {
     ${splitHTML(m.des)}
     ${m.list.length === 0 && S.month >= ymOf(t) ? `<div class="card">${emptyHTML('🧾', 'Nenhum lançamento neste mês ainda.')}</div>` : ''}
   </div>`;
+}
+
+function flowCardHTML(m) {
+  const ant = balancePrevious(S.month);
+  const fim = balanceProjected(S.month);
+  const mes = MONTHS[+S.month.slice(5) - 1].toLowerCase();
+  const prox = MONTHS[+addMonthsYM(S.month, 1).slice(5) - 1].toLowerCase();
+  return `<div class="card">
+    <h3>Fluxo de ${mes}</h3>
+    <div class="flow">
+      <div><span>Saldo anterior <small>(fim de ${MONTHS[+addMonthsYM(S.month, -1).slice(5) - 1].toLowerCase()})</small></span><b class="num">${money(ant)}</b></div>
+      <div><span>+ Receitas <small>${money(m.recPaid)} recebido</small></span><b class="num g">${money(m.recTotal)}</b></div>
+      <div><span>− Despesas <small>${money(m.desPaid)} pago</small></span><b class="num r">${money(m.desTotal)}</b></div>
+      <div class="tot"><span>= Saldo final previsto</span><b class="num ${fim < 0 ? 'r' : ''}">${money(fim)}</b></div>
+    </div>
+    <div class="small muted" style="margin-top:8px">O saldo final vira o saldo anterior de ${prox}.</div>
+  </div>`;
+}
+
+function banksCardHTML() {
+  const acc = accounts();
+  if (!acc.length) return `<div class="card"><h3>🏦 Nossos bancos</h3><p class="muted small" style="margin:0 0 12px">Cadastre as contas de cada um para acompanhar o saldo real de vocês.</p><button class="btn pri block" data-act="accounts">Cadastrar contas bancárias</button></div>`;
+  const owners = [...S.hh.members, 'ambos'].filter((o) => acc.some((a) => (a.owner || 'ambos') === o));
+  return `<div class="card"><h3>🏦 Nossos bancos <button class="link" data-act="accounts">Atualizar saldos</button></h3>
+    ${owners.map((o) => {
+      const list = acc.filter((a) => (a.owner || 'ambos') === o);
+      const tot = list.reduce((s, a) => s + accountBalance(a), 0);
+      return `<div class="bank-group"><div class="row-between bank-owner"><b>${esc(o === 'ambos' ? 'Conta conjunta' : memberName(o))}</b><b class="num">${money(tot)}</b></div>
+        ${list.map((a) => `<div class="bank-row"><span>${esc(a.name)}<small>${a.updatedAt ? 'atualizado ' + relTime(a.updatedAt) : ''}</small></span><b class="num ${accountBalance(a) < 0 ? 'r' : ''}">${money(accountBalance(a))}</b></div>`).join('')}</div>`;
+    }).join('')}
+  </div>`;
+}
+
+function openAccounts() {
+  const acc = accounts();
+  const ownerOpts = (sel) => [...S.hh.members.map((u) => [u, memberName(u)]), ['ambos', 'Conjunta']].map(([v, t]) => `<option value="${esc(v)}" ${v === sel ? 'selected' : ''}>${esc(t)}</option>`).join('');
+  openSheet(`<form data-form="accounts" autocomplete="off">
+    <div class="sheet-h"><h2>Contas bancárias</h2><button type="button" class="x-btn" data-act="closeSheet">✕</button></div>
+    <p class="small muted" style="margin:-4px 0 12px">Informe o saldo que aparece hoje no app do banco. Depois disso, o que vocês pagarem ou receberem no A Dois atualiza o saldo automaticamente.</p>
+    <div id="accList">${acc.map((a) => `<div class="acc-edit" data-id="${a.id}">
+        <div class="row-between"><b>${esc(a.name)}</b><button type="button" class="link small" data-act="delAccount" data-id="${a.id}" style="color:var(--red)">Remover</button></div>
+        <div class="small muted" style="margin:2px 0 6px">${esc((a.owner || 'ambos') === 'ambos' ? 'Conta conjunta' : memberName(a.owner))} · hoje no app: ${money(accountBalance(a))}</div>
+        <label class="field" style="margin:0"><span>Saldo atual no banco</span><input class="input money-in" name="bal_${a.id}" inputmode="numeric" value="${money(accountBalance(a))}" data-orig="${accountBalance(a)}"></label>
+      </div>`).join('') || '<div class="empty" style="padding:12px">Nenhuma conta cadastrada ainda.</div>'}</div>
+    ${acc.length ? '<button class="btn pri block" type="submit" style="margin:4px 0 18px">Salvar saldos</button>' : ''}
+    <div class="acc-new"><b>Adicionar conta</b>
+      <div class="two" style="margin-top:8px"><label class="field"><span>Banco / conta</span><input class="input" name="newName" maxlength="30" placeholder="Ex.: Nubank, Itaú"></label>
+      <label class="field"><span>De quem</span><select class="input" name="newOwner">${ownerOpts(S.user.uid)}</select></label></div>
+      <label class="field"><span>Saldo atual</span><input class="input money-in" name="newBal" inputmode="numeric" value="${money(0)}"></label>
+      <button type="button" class="btn block" data-act="addAccount">+ Adicionar conta</button>
+    </div>
+  </form>`, (p) => $$('.money-in', p).forEach((el) => bindMoneyInput(el, undefined, true)));
+}
+const readMoney = (el) => parseMoney(el.value) * (el.value.includes('-') ? -1 : 1);
+
+async function saveAccounts(list, act) {
+  try {
+    await B.updateHousehold(S.hid, { accounts: list });
+    if (act) B.log(S.hid, act).catch(() => {});
+  } catch (e) { toast('Não foi possível salvar', e.message, 'bad'); throw e; }
 }
 
 function donutHTML(des) {
@@ -865,10 +960,16 @@ function viewAjustes() {
     </div>
 
     <div class="card set-group">
-      <h3 style="margin:0">🏦 Saldo inicial</h3>
+      <h3 style="margin:0">🏦 Contas bancárias</h3>
+      <div class="small muted">${accounts().length ? `${accounts().length} conta${accounts().length > 1 ? 's' : ''} cadastrada${accounts().length > 1 ? 's' : ''} · total ${money(balanceNow())}` : 'Cadastre os bancos de cada um e informe o saldo atual.'}</div>
+      <button class="btn pri" data-act="accounts">${accounts().length ? 'Gerenciar contas e saldos' : 'Cadastrar contas bancárias'}</button>
+    </div>
+
+    ${accounts().length ? '' : `<div class="card set-group">
+      <h3 style="margin:0">💵 Saldo inicial (sem contas cadastradas)</h3>
       <div class="small muted">Quanto vocês tinham em conta ao começar a usar o app. Entra no "Saldo em conta hoje".</div>
       <form data-form="initBal" class="inline-form" style="grid-template-columns:1fr auto"><input class="input money-in" name="v" inputmode="numeric" value="${money(hh.initialBalance || 0)}"><button class="btn">Salvar</button></form>
-    </div>
+    </div>`}
 
     <div class="card set-group">
       <h3 style="margin:0">🏷️ Categorias personalizadas</h3>
@@ -938,6 +1039,9 @@ function openTxForm(tx = null, preset = {}) {
   const defaultDate = editing ? tx.dueDate : S.month === curYM() ? todayStr() : `${S.month}-01`;
   const respOpts = [...S.hh.members.map((u) => [u, memberName(u)]), ['ambos', 'Ambos / casa']];
   const resp = tx?.responsavel || 'ambos';
+  const lastAcct = ls.get(`adois_lastacct_${S.user.uid}`, '');
+  const defAcct = tx ? tx.accountId || '' : accounts().some((a) => a.id === lastAcct) ? lastAcct : '';
+  const acctOwner = (a) => ((a.owner || 'ambos') === 'ambos' ? 'conjunta' : firstName(memberName(a.owner)));
 
   openSheet(`<form data-form="tx" autocomplete="off">
     <div class="sheet-h"><h2>${editing ? 'Editar lançamento' : 'Novo lançamento'}</h2><button type="button" class="x-btn" data-act="closeSheet" aria-label="Fechar">✕</button></div>
@@ -951,6 +1055,7 @@ function openTxForm(tx = null, preset = {}) {
       <label class="field"><span id="dateLbl">Vencimento</span><input class="input" type="date" name="dueDate" required value="${defaultDate}"></label>
       <label class="field"><span>Responsável</span><select class="input" name="responsavel">${respOpts.map(([v, t]) => `<option value="${esc(v)}" ${v === resp ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
     </div>
+    ${accounts().length ? `<label class="field"><span>Conta bancária</span><select class="input" name="accountId"><option value="">Não informar</option>${accounts().map((a) => `<option value="${a.id}" ${a.id === defAcct ? 'selected' : ''}>${esc(a.name)} · ${esc(acctOwner(a))}</option>`).join('')}</select></label>` : ''}
     <label class="toggle-row"><span id="paidLbl">Já foi pago</span><span class="switch"><input type="checkbox" name="paid" ${tx ? (isPaid(tx) ? 'checked' : '') : ''}><span></span></span></label>
     ${!editing ? `<div class="two">
       <label class="field"><span>Repetição</span><select class="input" name="rec"><option value="none">Não repete</option><option value="mensal">Todo mês (12 meses)</option><option value="parcelada">Parcelada</option></select></label>
@@ -1035,13 +1140,16 @@ async function saveTx(form) {
   if (!description) return;
   const paid = form.paid.checked;
   const dueDate = form.dueDate.value;
-  const fields = { type: st.type, description, category: st.category, amount, responsavel: form.responsavel.value, notes: form.notes.value.trim() };
+  const accountId = form.accountId ? form.accountId.value : tx?.accountId || '';
+  if (form.accountId) ls.set(`adois_lastacct_${S.user.uid}`, accountId);
+  const fields = { type: st.type, description, category: st.category, amount, responsavel: form.responsavel.value, notes: form.notes.value.trim(), accountId };
+  const nowTs = Date.now();
   const me = S.user;
   const tipo = st.type === 'receita' ? 'uma receita' : 'uma despesa';
 
   try {
     if (tx) {
-      const patch = { ...fields, dueDate, status: paid ? 'pago' : 'pendente', paidAt: paid ? tx.paidAt || todayStr() : null, updatedBy: me.uid };
+      const patch = { ...fields, dueDate, status: paid ? 'pago' : 'pendente', paidAt: paid ? (isPaid(tx) ? tx.paidAt || todayStr() : todayStr()) : null, paidTs: paid ? (isPaid(tx) ? tx.paidTs || null : nowTs) : null, updatedBy: me.uid };
       const updates = [{ id: tx.id, patch }];
       if (form.applyFuture?.checked && tx.groupId) {
         S.txs.filter((x) => x.groupId === tx.groupId && x.id !== tx.id && x.dueDate > tx.dueDate).forEach((x) => updates.push({ id: x.id, patch: { ...fields, updatedBy: me.uid } }));
@@ -1054,14 +1162,14 @@ async function saveTx(form) {
       let list = [];
       if (st.rec === 'mensal') {
         const groupId = rid();
-        for (let i = 0; i < 12; i++) list.push({ ...base, dueDate: addMonthsDate(dueDate, i), status: i === 0 && paid ? 'pago' : 'pendente', paidAt: i === 0 && paid ? todayStr() : null, recurring: true, groupId });
+        for (let i = 0; i < 12; i++) list.push({ ...base, dueDate: addMonthsDate(dueDate, i), status: i === 0 && paid ? 'pago' : 'pendente', paidAt: i === 0 && paid ? todayStr() : null, paidTs: i === 0 && paid ? nowTs : null, recurring: true, groupId });
       } else if (st.rec === 'parcelada') {
         const n = Math.min(72, Math.max(2, parseInt(form.parcelas.value, 10) || 2));
         const per = Math.floor(amount / n), rest = amount - per * n;
         const groupId = rid();
-        for (let i = 0; i < n; i++) list.push({ ...base, amount: per + (i === 0 ? rest : 0), dueDate: addMonthsDate(dueDate, i), status: i === 0 && paid ? 'pago' : 'pendente', paidAt: i === 0 && paid ? todayStr() : null, installment: { n: i + 1, total: n }, groupId });
+        for (let i = 0; i < n; i++) list.push({ ...base, amount: per + (i === 0 ? rest : 0), dueDate: addMonthsDate(dueDate, i), status: i === 0 && paid ? 'pago' : 'pendente', paidAt: i === 0 && paid ? todayStr() : null, paidTs: i === 0 && paid ? nowTs : null, installment: { n: i + 1, total: n }, groupId });
       } else {
-        list = [{ ...base, dueDate, status: paid ? 'pago' : 'pendente', paidAt: paid ? todayStr() : null }];
+        list = [{ ...base, dueDate, status: paid ? 'pago' : 'pendente', paidAt: paid ? todayStr() : null, paidTs: paid ? nowTs : null }];
       }
       closeSheet();
       const extra = st.rec === 'parcelada' ? ` em ${list.length}x` : st.rec === 'mensal' ? ' (mensal)' : '';
@@ -1080,7 +1188,7 @@ async function togglePaid(id) {
   if (!t) return;
   const me = S.user;
   const nowPaid = !isPaid(t);
-  const patch = { status: nowPaid ? 'pago' : 'pendente', paidAt: nowPaid ? todayStr() : null, updatedBy: me.uid };
+  const patch = { status: nowPaid ? 'pago' : 'pendente', paidAt: nowPaid ? todayStr() : null, paidTs: nowPaid ? Date.now() : null, updatedBy: me.uid };
   // atualização otimista
   Object.assign(t, patch); render();
   const verb = nowPaid ? (t.type === 'receita' ? 'marcou como recebido' : 'pagou') : 'reabriu';
@@ -1164,6 +1272,27 @@ const actions = {
   goContas: (el) => { S.view = 'contas'; S.contasTab = el.dataset.v; window.scrollTo({ top: 0 }); render(); },
   goLanc: (el) => { S.view = 'lanc'; S.f.type = el.dataset.v; S.f.status = 'all'; window.scrollTo({ top: 0 }); render(); },
   bell: openActivity,
+  accounts: openAccounts,
+  addAccount: async (el) => {
+    const f = el.closest('form');
+    const name = f.newName.value.trim();
+    if (!name) { f.newName.focus(); return toast('Informe o nome do banco', '', 'warn'); }
+    const a = { id: 'a_' + rid(), name, owner: f.newOwner.value, balance: readMoney(f.newBal), updatedAt: Date.now(), updatedBy: S.user.uid };
+    try {
+      await saveAccounts([...accounts(), a], { uid: S.user.uid, name: S.user.name, action: 'bank', title: `${firstName(S.user.name)} cadastrou uma conta`, body: `${name} — ${money(a.balance)}` });
+      toast('Conta adicionada', `${name} — ${money(a.balance)}`, 'ok');
+      openAccounts();
+    } catch {}
+  },
+  delAccount: async (el) => {
+    const a = accounts().find((x) => x.id === el.dataset.id);
+    if (!a) return;
+    closeSheet();
+    await new Promise((r) => setTimeout(r, 260));
+    const ok = await confirmSheet('Remover conta?', `"${esc(a.name)}" sai do saldo de vocês. Os lançamentos não são apagados.`, [{ t: 'Remover', v: true, cls: 'danger' }]);
+    if (ok) { try { await saveAccounts(accounts().filter((x) => x.id !== a.id)); toast('Conta removida', '', 'ok'); } catch {} }
+    openAccounts();
+  },
   closeSheet,
   authMode: (el) => { authMode = el.dataset.v; renderAuth(); },
   google: async () => { try { await B.signInGoogle(); } catch (e) { toast('Não foi possível entrar', authMsg(e), 'bad'); } },
@@ -1239,6 +1368,24 @@ const forms = {
     catch (e) { toast('Não foi possível entrar', e.code === 'permission-denied' ? 'Código inválido ou espaço cheio.' : e.message, 'bad'); btn.disabled = false; }
   },
   tx: (f) => saveTx(f),
+  accounts: async (f) => {
+    const now = Date.now();
+    const changed = [];
+    const list = accounts().map((a) => {
+      const el = f[`bal_${a.id}`];
+      if (!el) return a;
+      const v = readMoney(el);
+      if (v === +el.dataset.orig) return a;
+      changed.push(`${a.name}: ${money(v)}`);
+      return { ...a, balance: v, updatedAt: now, updatedBy: S.user.uid };
+    });
+    closeSheet();
+    if (!changed.length) return toast('Nenhum saldo alterado', '', 'info', '🏦');
+    try {
+      await saveAccounts(list, { uid: S.user.uid, name: S.user.name, action: 'bank', title: `${firstName(S.user.name)} atualizou os saldos`, body: changed.join(' · ') });
+      toast('Saldos atualizados', `${changed.length} conta${changed.length > 1 ? 's' : ''}`, 'ok');
+    } catch {}
+  },
   hhName: (f) => { const v = f.name.value.trim(); if (v) B.updateHousehold(S.hid, { name: v }).then(() => toast('Nome atualizado', '', 'ok')).catch((e) => toast('Erro', e.message, 'bad')); },
   myName: async (f) => { const v = f.name.value.trim(); if (!v) return; try { await B.setName(S.user, v, S.hid); S.user.name = v; toast('Perfil atualizado', '', 'ok'); render(); } catch (e) { toast('Erro', e.message, 'bad'); } },
   initBal: (f) => B.updateHousehold(S.hid, { initialBalance: parseMoney(f.v.value) * (f.v.value.includes('-') ? -1 : 1) }).then(() => toast('Saldo inicial salvo', '', 'ok')).catch((e) => toast('Erro', e.message, 'bad')),
