@@ -319,11 +319,11 @@ async function firebaseBackend() {
           formaPagamento: Sc.enumString({ enum: ['pix', 'debito', 'credito', 'dinheiro', 'boleto', 'desconhecido'] }),
           itens: Sc.string(),
         },
-        optionalProperties: ['estabelecimento', 'valorTotal', 'data', 'categoria', 'formaPagamento', 'itens'],
       });
       const prompt = `Você lê fotos de notas e cupons fiscais brasileiros (NFC-e, cupom SAT, NF-e, recibos, comprovantes de pagamento).
 Extraia os dados e responda em JSON:
-- ok: false se a imagem não for um documento de compra/pagamento legível.
+- ok: false se a imagem não for um documento de compra/pagamento legível (nesse caso preencha os demais campos com valores vazios/0).
+Preencha SEMPRE todos os campos.
 - estabelecimento: nome comercial curto da loja/empresa (ex.: "Supermercado Confiança", "Drogasil", "Posto Shell"). Evite razão social longa com LTDA/S.A.
 - valorTotal: valor TOTAL efetivamente pago, em reais, número com ponto decimal (ex.: 123.45). Use "VALOR A PAGAR"/"TOTAL" após descontos, nunca subtotal nem troco.
 - data: data da compra no formato AAAA-MM-DD.
