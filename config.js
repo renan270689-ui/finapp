@@ -25,7 +25,7 @@ export const APP_NAME = "A Dois";
 export const APP_TAGLINE = "Finanças do casal, em tempo real";
 
 // Leitura de nota fiscal por foto (Firebase AI Logic / Gemini). Tenta na ordem.
-export const AI_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"];
+export const AI_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.8-flash"];
 
 // App Check (proteção contra abuso da IA). Deixe vazio se não estiver configurado.
-export const APP_CHECK_SITE_KEY = "";
+export const APP_CHECK_SITE_KEY = "6LeRDjYuAAAAAKG-cXS7_dxkTAkGo5K-ctKDO3RX";

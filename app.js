@@ -334,11 +334,14 @@ Extraia os dados e responda em JSON:
       for (const model of AI_MODELS || ['gemini-2.5-flash']) {
         try {
           const m = AI.getGenerativeModel(ai, { model, generationConfig: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0 } });
-          const r = await m.generateContent([prompt, { inlineData: { data: base64, mimeType } }]);
+          const r = await Promise.race([
+            m.generateContent([prompt, { inlineData: { data: base64, mimeType } }]),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout: a leitura demorou demais')), 30000)),
+          ]);
           return JSON.parse(r.response.text());
         } catch (e) {
           lastErr = e;
-          if (!/not found|404|not supported|is not available|deprecated/i.test(e.message || '')) throw e;
+          if (!/not found|404|not supported|no longer available|is not available|deprecated|timeout/i.test(e.message || '')) throw e;
         }
       }
       throw lastErr;
@@ -1191,6 +1194,7 @@ function receiptErrorMsg(e) {
   const m = (e && (e.code || '') + ' ' + (e.message || '')) || '';
   if (/app-?check/i.test(m)) return 'A proteção App Check bloqueou a leitura. Me avise para ajustar a configuração.';
   if (/429|quota|exhausted|rate/i.test(m)) return 'Limite gratuito de leituras atingido por agora. Tente em alguns minutos ou preencha à mão.';
+  if (/timeout/i.test(m)) return 'A leitura demorou demais. Tente de novo em instantes ou preencha à mão.';
   if (/network|fetch|offline/i.test(m) || !navigator.onLine) return 'Sem internet para ler a nota. Preencha à mão ou tente de novo.';
   return e && e.message ? e.message : 'Não foi possível ler a nota.';
 }
