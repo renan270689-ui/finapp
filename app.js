@@ -5,7 +5,7 @@
 // ============================================================
 import { firebaseConfig, vapidKey, APP_NAME, APP_TAGLINE, AI_MODELS, APP_CHECK_SITE_KEY } from './config.js';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const DEMO = !firebaseConfig || !firebaseConfig.apiKey;
 
 /* ------------------------------------------------------------
@@ -704,7 +704,7 @@ function renderShell() {
 function renderTop() {
   const top = $('#top');
   if (!top || !S.hh) return;
-  const showMonth = S.view !== 'ajustes';
+  const showMonth = S.view !== 'ajustes' && S.view !== 'parcelas';
   const isCur = S.month === curYM();
   top.innerHTML = `<div class="top-row">
       <div class="logo-mark"></div>
@@ -734,6 +734,7 @@ function doRender() {
   if (S.view === 'painel') v.innerHTML = viewPainel();
   else if (S.view === 'lanc') { v.innerHTML = viewLanc(); renderLancList(); }
   else if (S.view === 'contas') v.innerHTML = viewContas();
+  else if (S.view === 'parcelas') v.innerHTML = viewParcelas();
   else if (S.view === 'ajustes') { v.innerHTML = viewAjustes(); $$('.money-in', v).forEach((el) => bindMoneyInput(el, undefined, true)); }
   if (S.flashIds.size) setTimeout(() => S.flashIds.clear(), 1700);
 }
@@ -747,7 +748,7 @@ function txItem(t) {
   const late = !p && t.type === 'despesa' && t.dueDate < todayStr();
   const stTxt = p ? (t.type === 'receita' ? 'Recebido' : 'Pago') : late ? 'Atrasada' : t.type === 'receita' ? 'A receber' : 'A pagar';
   const meta = [c.name, fmtDate(t.dueDate)];
-  if (t.installment) meta.push(`${t.installment.n}/${t.installment.total}`);
+  if (t.installment) meta.push(`${t.installment.n}/${t.installment.total}${t.antecipada ? ' antecipada' : ''}`);
   if (t.recurring) meta.push('🔁');
   const ac = t.accountId && accounts().find((a) => a.id === t.accountId);
   if (t.payMethod) meta.push(payLabel(t.payMethod));
@@ -788,6 +789,7 @@ function viewPainel() {
 
     ${flowCardHTML(m)}
     ${banksCardHTML()}
+    ${installmentsCardHTML()}
 
     <div class="kpis">
       <button class="kpi" data-act="goLanc" data-v="receita"><div class="k-top"><span class="k-ico bg-g">↑</span>Receitas</div><div class="k-val g num">${money(m.recTotal)}</div><div class="k-sub">${money(m.recPaid)} recebido</div></button>
@@ -875,6 +877,135 @@ async function saveAccounts(list, act) {
     await B.updateHousehold(S.hid, { accounts: list });
     if (act) B.log(S.hid, act).catch(() => {});
   } catch (e) { toast('Não foi possível salvar', e.message, 'bad'); throw e; }
+}
+
+/* ---------- Parcelamentos ---------- */
+function installmentSeries() {
+  const by = {};
+  S.txs.forEach((t) => { if (t.groupId && t.installment) (by[t.groupId] = by[t.groupId] || []).push(t); });
+  return Object.entries(by).map(([gid, list]) => {
+    list.sort((a, b) => a.installment.n - b.installment.n);
+    const total = list[0].installment.total;
+    const firstN = list[0].installment.n;
+    const paidL = list.filter(isPaid), pend = list.filter((t) => !isPaid(t)).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    const ref = pend[0] || list[list.length - 1];
+    return {
+      gid, list, total, pend,
+      desc: ref.description, type: ref.type, cat: catOf(ref), payMethod: ref.payMethod || '',
+      paidCount: (firstN - 1) + paidL.length,
+      remaining: pend.length, remainingSum: sum(pend),
+      next: pend[0] || null, last: pend[pend.length - 1] || null,
+      saved: list.reduce((s2, t) => s2 + (t.originalAmount ? t.originalAmount - t.amount : 0), 0),
+    };
+  }).sort((a, b) => (b.remaining > 0) - (a.remaining > 0) || (a.next?.dueDate || '').localeCompare(b.next?.dueDate || ''));
+}
+const ymLabelShort = (d) => `${shortMonth(ymOf(d)).toLowerCase()}/${d.slice(2, 4)}`;
+
+function installmentsCardHTML() {
+  const act = installmentSeries().filter((x) => x.remaining > 0 && x.type === 'despesa');
+  if (!act.length) return '';
+  const tot = act.reduce((s2, x) => s2 + x.remainingSum, 0);
+  const lastDate = act.map((x) => x.last.dueDate).sort().pop();
+  return `<button class="card inst-card" data-act="nav" data-v="parcelas">
+    <div class="row-between"><b>📆 Parcelamentos</b><span class="link">Ver ›</span></div>
+    <div class="inst-sum"><span>${act.length} ativo${act.length > 1 ? 's' : ''} · faltam</span><b class="num">${money(tot)}</b><span>até ${ymLabelShort(lastDate)}</span></div>
+  </button>`;
+}
+
+function viewParcelas() {
+  const all = installmentSeries();
+  const act = all.filter((x) => x.remaining > 0), done = all.filter((x) => x.remaining === 0);
+  const tot = act.filter((x) => x.type === 'despesa').reduce((s2, x) => s2 + x.remainingSum, 0);
+  const card = (x) => {
+    const pct = Math.round((x.paidCount / x.total) * 100);
+    const credit = x.payMethod === 'credito';
+    return `<div class="card inst">
+      <div class="row-between"><div class="row-left"><span class="ic" style="background:${x.cat.color}22;width:36px;height:36px">${x.cat.icon}</span><div><b>${esc(x.desc)}</b><div class="small muted">${esc(x.cat.name)}${x.payMethod ? ' · ' + esc(payLabel(x.payMethod)) : ''}</div></div></div>
+        <b class="num">${x.paidCount}/${x.total}</b></div>
+      <div class="progress" style="margin:12px 0 8px"><i style="width:${pct}%"></i></div>
+      ${x.remaining ? `<div class="inst-grid">
+        <div><span>Faltam</span><b>${x.remaining} parcela${x.remaining > 1 ? 's' : ''}</b></div>
+        <div><span>Saldo a pagar</span><b class="num">${money(x.remainingSum)}</b></div>
+        <div><span>Próxima</span><b>${fmtDate(x.next.dueDate)} · ${money(x.next.amount)}</b></div>
+        <div><span>Termina em</span><b>${ymLabelShort(x.last.dueDate)}</b></div>
+      </div>
+      ${x.saved > 0 ? `<div class="small g" style="margin-top:8px">Economia com antecipação: ${money(x.saved)}</div>` : ''}
+      ${credit ? '<div class="small muted" style="margin-top:10px">💳 Compra no cartão de crédito: antecipação é feita pelo banco.</div>' : `<button class="btn block" style="margin-top:12px" data-act="anticipate" data-gid="${x.gid}">⏩ Antecipar parcelas</button>`}`
+      : `<div class="small g">✓ Quitado${x.saved > 0 ? ` · economia de ${money(x.saved)}` : ''}</div>`}
+    </div>`;
+  };
+  return `<div class="stack">
+    <button class="link" data-act="nav" data-v="painel" style="text-align:left">‹ Voltar ao painel</button>
+    <div class="card hero" style="padding:16px"><div class="lbl">Total ainda a pagar em parcelas</div><div class="big num" style="font-size:28px;margin-bottom:0">${money(tot)}</div></div>
+    ${act.length ? act.map(card).join('') : `<div class="card">${emptyHTML('📆', 'Nenhum parcelamento em aberto. Ao lançar, escolha Repetição → Parcelada.', true)}</div>`}
+    ${done.length ? `<div class="day-h"><span>Quitados</span></div>${done.map(card).join('')}` : ''}
+  </div>`;
+}
+
+function openAnticipate(gid) {
+  const x = installmentSeries().find((y) => y.gid === gid);
+  if (!x || !x.remaining) return;
+  const st = { k: 1, which: 'ultimas' };
+  const lastAcct = ls.get(`adois_lastacct_${S.user.uid}`, '');
+  const pick = () => (st.which === 'ultimas' ? x.pend.slice(-st.k) : x.pend.slice(0, st.k));
+  openSheet(`<form data-form="anticipate" autocomplete="off">
+    <div class="sheet-h"><h2>Antecipar parcelas</h2><button type="button" class="x-btn" data-act="closeSheet">✕</button></div>
+    <div class="small muted" style="margin:-6px 0 12px"><b>${esc(x.desc)}</b> · faltam ${x.remaining} de ${x.total} (${money(x.remainingSum)})</div>
+    <label class="field"><span>Quantas parcelas</span>
+      <div class="stepper"><button type="button" data-d="-1">−</button><input class="input" name="k" type="number" min="1" max="${x.remaining}" value="1" inputmode="numeric"><button type="button" data-d="1">+</button><button type="button" class="chip" data-all>Todas (${x.remaining})</button></div></label>
+    <div class="field"><span>Quais parcelas</span><div class="seg" id="antWhich"><button type="button" data-w="ultimas" class="on">Últimas</button><button type="button" data-w="proximas">Próximas</button></div>
+      <div class="small muted" style="margin-top:6px">Em financiamento (ex.: carro), antecipar as <b>últimas</b> geralmente dá o maior desconto de juros e encurta o prazo.</div></div>
+    <div class="ant-sel" id="antSel"></div>
+    <label class="field"><span>Valor efetivamente pago (com desconto)</span><input class="input money-in" name="paidValue" inputmode="numeric"></label>
+    <div class="amount-hint" id="antHint" style="text-align:left"></div>
+    ${accounts().length ? `<label class="field"><span>Pago com a conta</span><select class="input" name="accountId"><option value="">Não informar</option>${accounts().map((a) => `<option value="${a.id}" ${a.id === lastAcct ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>` : ''}
+    <button class="btn pri block" type="submit">Confirmar antecipação</button>
+  </form>`, (p) => {
+    const f = $('form', p);
+    const val = f.paidValue;
+    bindMoneyInput(val, () => hint());
+    let userEdited = false;
+    val.addEventListener('input', () => { userEdited = true; });
+    const hint = () => {
+      const sel = pick(), orig = sum(sel), paid = parseMoney(val.value);
+      const d = orig - paid;
+      $('#antHint', p).innerHTML = paid && d > 0 ? `<span class="g">Desconto de ${money(d)} (${((d / orig) * 100).toFixed(1).replace('.', ',')}%)</span>` : paid > orig ? '<span class="r">Valor maior que o das parcelas</span>' : '';
+    };
+    const refresh = () => {
+      st.k = Math.min(x.remaining, Math.max(1, parseInt(f.k.value, 10) || 1));
+      f.k.value = st.k;
+      const sel = pick();
+      $('#antSel', p).innerHTML = `<div class="small muted">Parcelas: ${sel.map((t) => `${t.installment.n}ª (${fmtDate(t.dueDate)})`).join(', ')}</div><div class="row-between" style="margin-top:4px"><span>Valor original</span><b class="num">${money(sum(sel))}</b></div>`;
+      if (!userEdited) val.value = money(sum(sel));
+      hint();
+    };
+    p.querySelector('.stepper').addEventListener('click', (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      f.k.value = b.hasAttribute('data-all') ? x.remaining : (+f.k.value || 1) + +b.dataset.d;
+      refresh();
+    });
+    f.k.addEventListener('input', refresh);
+    $('#antWhich', p).addEventListener('click', (e) => { const b = e.target.closest('[data-w]'); if (!b) return; st.which = b.dataset.w; $$('#antWhich button', p).forEach((y) => y.classList.toggle('on', y === b)); refresh(); });
+    f._go = async () => {
+      const sel = pick(), orig = sum(sel), paid = parseMoney(val.value);
+      if (!paid) return toast('Informe o valor pago', '', 'warn');
+      if (paid > orig) return toast('Valor maior que o das parcelas', 'Confira o valor pago', 'warn');
+      const today = todayStr(), now = Date.now();
+      const accountId = f.accountId ? f.accountId.value : '';
+      let left = paid;
+      const updates = sel.map((t, i) => {
+        const amt = i === sel.length - 1 ? left : Math.round((t.amount * paid) / orig);
+        left -= amt;
+        return { id: t.id, patch: { status: 'pago', paidAt: today, paidTs: now, dueDate: today, originalDueDate: t.dueDate, originalAmount: t.originalAmount || t.amount, amount: amt, antecipada: true, ...(accountId ? { accountId } : {}), updatedBy: S.user.uid } };
+      });
+      closeSheet();
+      try {
+        await B.updateTxs(S.hid, updates, { uid: S.user.uid, name: S.user.name, action: 'pay', title: `${firstName(S.user.name)} antecipou ${sel.length} parcela${sel.length > 1 ? 's' : ''}`, body: `${x.desc} — ${money(paid)}${orig > paid ? ` (economia de ${money(orig - paid)})` : ''}` });
+        toast('Antecipação registrada', orig > paid ? `Economia de ${money(orig - paid)}` : `${sel.length} parcela${sel.length > 1 ? 's' : ''} quitada${sel.length > 1 ? 's' : ''}`, 'ok');
+      } catch (e) { toast('Não foi possível salvar', e.message, 'bad'); }
+    };
+    refresh();
+  });
 }
 
 function donutHTML(des) {
@@ -1092,6 +1223,7 @@ function openTxForm(tx = null, preset = {}) {
     type: tx?.type || preset.type || 'despesa',
     category: tx?.category || null,
     rec: 'none',
+    parcMode: 'parcela',
     pay: tx?.payMethod || '',
   };
   const defaultDate = editing ? tx.dueDate : S.month === curYM() ? todayStr() : `${S.month}-01`;
@@ -1121,7 +1253,11 @@ function openTxForm(tx = null, preset = {}) {
     <label class="toggle-row"><span id="paidLbl">Já foi pago</span><span class="switch"><input type="checkbox" name="paid" ${tx ? (isPaid(tx) ? 'checked' : '') : ''}><span></span></span></label>
     ${!editing ? `<div class="two">
       <label class="field"><span>Repetição</span><select class="input" name="rec"><option value="none">Não repete</option><option value="mensal">Todo mês (12 meses)</option><option value="parcelada">Parcelada</option></select></label>
-      <label class="field hidden" id="parcWrap"><span>Nº de parcelas</span><input class="input" type="number" name="parcelas" min="2" max="72" value="2" inputmode="numeric"></label>
+      <label class="field hidden" id="parcWrap"><span>Total de parcelas</span><input class="input" type="number" name="parcelas" min="2" max="120" value="2" inputmode="numeric"></label>
+    </div>
+    <div class="parc-extra hidden" id="parcExtra">
+      <div class="field"><span>O valor informado é</span><div class="seg" id="parcMode"><button type="button" data-m="parcela" class="on">De cada parcela</button><button type="button" data-m="total">Total da compra</button></div></div>
+      <label class="field"><span>Esta é a parcela nº <small class="muted">(para financiamento já em andamento)</small></span><input class="input" type="number" name="parcStart" min="1" max="120" value="1" inputmode="numeric"></label>
     </div>` : ''}
     ${editing && tx.groupId ? `<label class="check"><input type="checkbox" name="applyFuture"> Aplicar também às próximas desta série</label>` : ''}
     <label class="field"><span>Observações (opcional)</span><textarea class="input" name="notes" maxlength="300" rows="2">${esc(tx?.notes || '')}</textarea></label>
@@ -1143,7 +1279,13 @@ function openTxForm(tx = null, preset = {}) {
     const hint = () => {
       const v = parseMoney(amt.value);
       const h = $('#amtHint', p);
-      if (st.rec === 'parcelada') { const n = Math.max(2, +form.parcelas.value || 2); h.textContent = v ? `Valor total · ${n}x de ${money(Math.floor(v / n))}` : 'Informe o valor TOTAL da compra'; }
+      if (st.rec === 'parcelada') {
+        const n = Math.max(2, +form.parcelas.value || 2);
+        const start = Math.min(n, Math.max(1, +form.parcStart.value || 1));
+        const per = st.parcMode === 'total' ? Math.floor(v / n) : v;
+        const qtd = n - start + 1;
+        h.textContent = v ? `${n}x de ${money(per)} · serão lançadas ${qtd} parcela${qtd > 1 ? 's' : ''} (${start} a ${n}) = ${money(per * qtd)}` : st.parcMode === 'total' ? 'Informe o valor TOTAL da compra' : 'Informe o valor de CADA parcela';
+      }
       else if (st.rec === 'mensal') h.textContent = 'Será lançado nos próximos 12 meses';
       else h.textContent = '';
     };
@@ -1162,8 +1304,11 @@ function openTxForm(tx = null, preset = {}) {
     if (!editing) bindReceiptScan(p, form, st, sync, syncPay);
     // Máscara tipo "caixa eletrônico": os dígitos entram sempre pela direita
     bindMoneyInput(amt, hint);
-    if (form.rec) form.rec.addEventListener('change', () => { st.rec = form.rec.value; $('#parcWrap', p).classList.toggle('hidden', st.rec !== 'parcelada'); hint(); });
+    if (form.rec) form.rec.addEventListener('change', () => { st.rec = form.rec.value; $('#parcWrap', p).classList.toggle('hidden', st.rec !== 'parcelada'); $('#parcExtra', p).classList.toggle('hidden', st.rec !== 'parcelada'); hint(); });
     if (form.parcelas) form.parcelas.addEventListener('input', hint);
+    if (form.parcStart) form.parcStart.addEventListener('input', hint);
+    const pm = $('#parcMode', p);
+    if (pm) pm.addEventListener('click', (e) => { const b = e.target.closest('[data-m]'); if (!b) return; st.parcMode = b.dataset.m; $$('button', pm).forEach((x) => x.classList.toggle('on', x === b)); hint(); });
     // auto-categoria quando a descrição já existe
     form.description.addEventListener('change', () => {
       const prev = S.txs.filter((t) => t.description.toLowerCase() === form.description.value.trim().toLowerCase()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
@@ -1299,15 +1444,20 @@ async function saveTx(form) {
         const groupId = rid();
         for (let i = 0; i < 12; i++) list.push({ ...base, dueDate: addMonthsDate(dueDate, i), status: i === 0 && paid ? 'pago' : 'pendente', paidAt: i === 0 && paid ? todayStr() : null, paidTs: i === 0 && paid ? nowTs : null, recurring: true, groupId });
       } else if (st.rec === 'parcelada') {
-        const n = Math.min(72, Math.max(2, parseInt(form.parcelas.value, 10) || 2));
-        const per = Math.floor(amount / n), rest = amount - per * n;
+        const n = Math.min(120, Math.max(2, parseInt(form.parcelas.value, 10) || 2));
+        const start = Math.min(n, Math.max(1, parseInt(form.parcStart.value, 10) || 1));
+        const byTotal = st.parcMode === 'total';
+        const per = byTotal ? Math.floor(amount / n) : amount, rest = byTotal ? amount - per * n : 0;
         const groupId = rid();
-        for (let i = 0; i < n; i++) list.push({ ...base, amount: per + (i === 0 ? rest : 0), dueDate: addMonthsDate(dueDate, i), status: i === 0 && paid ? 'pago' : 'pendente', paidAt: i === 0 && paid ? todayStr() : null, paidTs: i === 0 && paid ? nowTs : null, installment: { n: i + 1, total: n }, groupId });
+        for (let k = start; k <= n; k++) {
+          const i = k - start;
+          list.push({ ...base, amount: per + (k === 1 ? rest : 0), dueDate: addMonthsDate(dueDate, i), status: i === 0 && paid ? 'pago' : 'pendente', paidAt: i === 0 && paid ? todayStr() : null, paidTs: i === 0 && paid ? nowTs : null, installment: { n: k, total: n }, groupId });
+        }
       } else {
         list = [{ ...base, dueDate, status: paid ? 'pago' : 'pendente', paidAt: paid ? todayStr() : null, paidTs: paid ? nowTs : null }];
       }
       closeSheet();
-      const extra = st.rec === 'parcelada' ? ` em ${list.length}x` : st.rec === 'mensal' ? ' (mensal)' : '';
+      const extra = st.rec === 'parcelada' ? ` (${list.length} parcela${list.length > 1 ? 's' : ''})` : st.rec === 'mensal' ? ' (mensal)' : '';
       await B.addTxs(S.hid, list, { uid: me.uid, name: me.name, action: 'add', title: `${firstName(me.name)} lançou ${tipo}`, body: `${description} — ${money(amount)}${extra}` });
       toast(st.type === 'receita' ? 'Receita adicionada' : 'Despesa adicionada', list.length > 1 ? `${list.length} lançamentos criados` : '', 'ok');
       if (ymOf(dueDate) !== S.month) { S.month = ymOf(dueDate); render(); }
@@ -1408,6 +1558,7 @@ const actions = {
   goLanc: (el) => { S.view = 'lanc'; S.f.type = el.dataset.v; S.f.status = 'all'; window.scrollTo({ top: 0 }); render(); },
   bell: openActivity,
   accounts: openAccounts,
+  anticipate: (el) => openAnticipate(el.dataset.gid),
   addAccount: async (el) => {
     const f = el.closest('form');
     const name = f.newName.value.trim();
@@ -1503,6 +1654,7 @@ const forms = {
     catch (e) { toast('Não foi possível entrar', e.code === 'permission-denied' ? 'Código inválido ou espaço cheio.' : e.message, 'bad'); btn.disabled = false; }
   },
   tx: (f) => saveTx(f),
+  anticipate: (f) => f._go && f._go(),
   accounts: async (f) => {
     const now = Date.now();
     const changed = [];

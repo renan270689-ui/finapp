@@ -283,3 +283,17 @@ textarea.input { resize: vertical; min-height: 64px; }
 .pay-chips .chip.on { background: var(--green); border-color: var(--green); }
 .pulse { animation: pulse 1.2s ease 3; border-radius: 12px; }
 @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 transparent; } 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--pri) 30%, transparent); } }
+
+/* ---------- v1.3: parcelamentos ---------- */
+.inst-card { width: 100%; text-align: left; display: block; }
+.inst-sum { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-top: 6px; font-size: 13px; color: var(--muted); }
+.inst-sum b { font-size: 20px; color: var(--text); }
+.row-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.inst-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.inst-grid span { display: block; font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.inst-grid b { font-size: 14px; }
+.stepper { display: flex; gap: 6px; align-items: center; }
+.stepper > button:not(.chip) { width: 42px; height: 44px; border-radius: 12px; background: var(--card2); border: 1px solid var(--line); font-size: 20px; font-weight: 700; }
+.stepper .input { width: 80px; text-align: center; font-weight: 700; }
+.ant-sel { background: var(--card2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; font-size: 14px; }
+.parc-extra { background: var(--card2); border: 1px dashed var(--line); border-radius: 12px; padding: 10px 12px 2px; margin-bottom: 12px; }
